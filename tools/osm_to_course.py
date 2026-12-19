@@ -127,9 +127,11 @@ def centroid(ring):
 
 
 def latlon_centroid(ring_ll):
-    """Centroid of a [lat, lon] ring, returned as (lat, lon)."""
-    c = centroid([(p[1], p[0]) for p in ring_ll])
-    return (c[1], c[0])
+    """Centroid of a [lat, lon] ring, returned as (lat, lon). Computed
+    relative to the first point: raw degrees lose precision in the shoelace."""
+    lat0, lon0 = ring_ll[0]
+    c = centroid([(p[1] - lon0, p[0] - lat0) for p in ring_ll])
+    return (c[1] + lat0, c[0] + lon0)
 
 
 def point_in_ring(p, ring):
@@ -202,6 +204,32 @@ def to_int(v):
         return None
 
 
+def pick_by_routing(refs, here):
+    """Several courses share hole numbers and OSM doesn't name them. Build one
+    chain per candidate hole 1, each time taking the next-numbered hole whose
+    tee is nearest the previous green, and keep the chain with the shortest
+    walks between holes (plus its distance from the given point)."""
+    nums = sorted(refs)
+    best, best_score = None, float("inf")
+    for first in refs[nums[0]]:
+        chain, gaps = {nums[0]: [first]}, 0.0
+        prev = first
+        for n in nums[1:]:
+            nxt = min(refs[n], key=lambda h: dist(prev["xy"][-1], h["xy"][0])
+                      if dist(prev["xy"][-1], h["xy"][0]) <= dist(prev["xy"][-1], h["xy"][-1])
+                      else dist(prev["xy"][-1], h["xy"][-1]))
+            gaps += min(dist(prev["xy"][-1], nxt["xy"][0]),
+                        dist(prev["xy"][-1], nxt["xy"][-1]),
+                        dist(prev["xy"][0], nxt["xy"][0]))
+            chain[n] = [nxt]
+            prev = nxt
+        near = min(line_dist(here, h[0]["xy"]) for h in chain.values())
+        score = gaps + near
+        if score < best_score:
+            best, best_score = chain, score
+    return best
+
+
 # ---------------------------------------------------------------- main build
 def build(args):
     r = args.radius
@@ -246,13 +274,21 @@ def build(args):
                or key in h["tags"].get("name", "").lower()]
         how = f'holes tagged with course name containing "{args.course}"'
     else:
-        areas = []
+        areas, near = [], []
         for e in els:
             if e.get("tags", {}).get("leisure") == "golf_course":
                 for ring in element_rings(e):
                     xy = [P.xy(p) for p in ring]
                     if point_in_ring(here, xy):
                         areas.append((e, xy))
+                    else:
+                        near.append((line_dist(here, xy), e, xy))
+        if not areas and near:
+            # point just outside every course outline (e.g. at the clubhouse):
+            # use the nearest outline within 500 m
+            d, e, xy = min(near, key=lambda a: a[0])
+            if d <= 500:
+                areas.append((e, xy))
         if areas:
             # smallest golf_course area containing the point
             def area(xy):
@@ -260,7 +296,8 @@ def build(args):
                                for i in range(len(xy)))) / 2
             e, ring = min(areas, key=lambda a: area(a[1]))
             sel = [h for h in all_holes
-                   if point_in_ring(h["xy"][len(h["xy"]) // 2], ring)]
+                   if any(point_in_ring(q, ring) for q in
+                          (h["xy"][0], h["xy"][len(h["xy"]) // 2], h["xy"][-1]))]
             how = f'holes inside golf course area "{e["tags"].get("name", e["id"])}"'
         else:
             sel = [h for h in all_holes if line_dist(here, h["xy"]) < 1300]
@@ -275,8 +312,12 @@ def build(args):
     if dupes:
         names = sorted({h["tags"].get("golf:course:name", "?")
                         for v in dupes.values() for h in v})
-        raise SystemExit(f"Found duplicate hole numbers using {how}: several "
-                         f"courses here. Pass --course with one of: {names}")
+        if len(names) > 1 and not args.by_routing:
+            raise SystemExit(f"Found duplicate hole numbers using {how}: several "
+                             f"courses here. Pass --course with one of: {names}")
+        # No course names to tell them apart: follow the routing instead
+        refs = pick_by_routing(refs, here)
+        how += ", split from neighbouring courses by following green-to-tee routing"
     if not refs:
         raise SystemExit(f"No numbered holes found using {how}.")
     print(f"Using {len(refs)} {how}.", file=sys.stderr)
@@ -339,6 +380,16 @@ def build(args):
         if h["green"]:
             polys.insert(0, h["green"])
         tee = {"lat": h["ll"][0][0], "lng": h["ll"][0][1]}
+        # per-tee card yardages, when mapped as dist:<tee colour>=* on the hole
+        card = {}
+        for k, v in t.items():
+            if k.startswith("dist:"):
+                m = re.match(r"\s*([\d.]+)\s*(yd|yds|y|m)?\s*$", v)
+                if m:
+                    val = float(m.group(1))
+                    if m.group(2) == "m":
+                        val *= YARDS_PER_M
+                    card[k[5:]] = round(val)
         if h["green"]:
             c = latlon_centroid(h["green"]["ll"])
             flag = {"lat": round(c[0], 7), "lng": round(c[1], 7)}
@@ -348,10 +399,10 @@ def build(args):
             "number": hole_number(t.get("ref")),
             "par": par,
             "yardage": yards,
-            "handicap": to_int(t.get("handicap")),
+            "handicap": to_int(t.get("handicap") or t.get("handicap:men")),
             "polygons": [{"type": f["type"], "coordinates": f["ll"]} for f in polys],
-            "tee_yardages": {"blue": yards, "white": yards},
-            "tee_positions": {"blue": tee, "white": dict(tee)},
+            "tee_yardages": card or {"blue": yards, "white": yards},
+            "tee_positions": {k: dict(tee) for k in (card or {"blue": 0, "white": 0})},
             "flag_position": flag,
         })
         if not h["green"]:
@@ -385,6 +436,9 @@ def main():
     ap.add_argument("--name", required=True, help="course name for the file")
     ap.add_argument("--club", help="club name (defaults to --name)")
     ap.add_argument("--course", help="match OSM golf:course:name (clubs with several courses)")
+    ap.add_argument("--by-routing", action="store_true",
+                    help="when courses share hole numbers, split them by routing "
+                         "even if OSM names them (default only when it doesn't)")
     ap.add_argument("--radius", type=int, default=2500, help="search radius in metres")
     ap.add_argument("--id", type=int, default=None)
     ap.add_argument("--city")
