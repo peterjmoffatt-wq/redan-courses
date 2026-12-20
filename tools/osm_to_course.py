@@ -299,6 +299,11 @@ def build(args):
                    if any(point_in_ring(q, ring) for q in
                           (h["xy"][0], h["xy"][len(h["xy"]) // 2], h["xy"][-1]))]
             how = f'holes inside golf course area "{e["tags"].get("name", e["id"])}"'
+            if len({hole_number(h["tags"].get("ref")) for h in sel}) < 9:
+                # outline broken or partial in OSM: fall back to a radius search
+                sel = [h for h in all_holes if line_dist(here, h["xy"]) < args.radius * 0.8]
+                how = (f"holes within {int(args.radius * 0.8)} m of the point (the OSM "
+                       f'outline "{e["tags"].get("name", e["id"])}" held too few holes)')
         else:
             sel = [h for h in all_holes if line_dist(here, h["xy"]) < 1300]
             how = "holes within 1300 m of the point"
